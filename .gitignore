@@ -1,0 +1,19 @@
+# Installed and generated folders.
+node_modules/
+dist/
+test-results/
+playwright-report/
+.tmp/
+*.log
+
+# Downloaded bundles, scenes and archives used for testing. Never committed.
+*.unity3d
+*.bundle
+*.unityfs
+*.unitypackage
+*.zip
+downloads/
+bundles/
+
+# Test fixtures that are downloaded or cannot be shared.
+fixtures/

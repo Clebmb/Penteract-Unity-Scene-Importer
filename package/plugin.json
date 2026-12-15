@@ -1,0 +1,13 @@
+{
+  "format": "penteract-plugin",
+  "manifestVersion": 2,
+  "id": "moreobjects.unity-scene",
+  "name": "Penteract Unity Scene Importer",
+  "version": "1.0.0",
+  "summary": "Read a Unity scene, or the built bundle a shipped game hands you, and bring it into Penteract at its true size.",
+  "author": { "name": "Penteract" },
+  "license": "MIT",
+  "icon": "icons/icon.png",
+  "tags": ["world", "utility"],
+  "contributes": { "importers": "importers/" }
+}
