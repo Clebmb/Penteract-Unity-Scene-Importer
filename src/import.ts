@@ -76,6 +76,8 @@ export interface UnityImportOptions {
   readonly name?: string;
   readonly lzma?: UnityFsLzmaDecoder;
   readonly maxBytes?: number;
+  /** The 32-byte UnityCN key for an encrypted Unity 6 / VRChat bundle. */
+  readonly decryptionKey?: Uint8Array;
   readonly maxTriangles?: number;
   /** A node to read, when a bundle holds several scenes. Default: the node with the most GameObjects. */
   readonly node?: string;
@@ -450,14 +452,14 @@ function readGameObjects(fileSet: FileSet, sceneIndex: number, file: SerializedF
       if (!raw || typeof raw !== "object" || raw instanceof Uint8Array || Array.isArray(raw)) continue;
       const pair = raw as UnityObject;
       // A stored tree writes `{ first: classId, second: PPtr }`; Unity's own layout reader writes `{ pointer }`.
-      const pointer = objectField(pair, "second") ?? objectField(pair, "pointer") ?? pair;
+      const pointer = objectField(pair, "second") ?? objectField(pair, "component") ?? objectField(pair, "pointer") ?? pair;
       const pathId = numberField(pointer, "m_PathID");
       if (!pathId) continue;
-      components.push({
-        classId: numberField(pair, "classId", numberField(pair, "first")),
-        fileId: numberField(pointer, "m_FileID"),
-        pathId,
-      });
+      const fileId = numberField(pointer, "m_FileID");
+      const declaredClass = numberField(pair, "classId", numberField(pair, "first"));
+      // Real bundles store only the pointer in `m_Component`; the class id comes from the object it names.
+      const classId = declaredClass || fileSet.find(fileId, pathId, sceneIndex)?.object.classId || 0;
+      components.push({ classId, fileId, pathId });
     }
     const transform = entry?.transform ?? null;
     const father = transform ? pointerField(transform, "m_Father") : null;
@@ -567,7 +569,7 @@ function* readBundleSteps(bytes: Uint8Array, options: UnityImportOptions, sliceS
   // What came in but deserves one sentence: a clamped HDR texture, and anything else the reader must not pass silently.
   const notes: string[] = [];
   options.onProgress?.("read", 0, 1);
-  const archive = openUnityFs(bytes, { lzma: options.lzma, maxBytes: options.maxBytes });
+  const archive = openUnityFs(bytes, { lzma: options.lzma, maxBytes: options.maxBytes, decryptionKey: options.decryptionKey });
   const fileSet = new FileSet(archive);
   options.onProgress?.("read", 1, 1);
   for (const node of archive.nodes) {
@@ -660,8 +662,8 @@ function* readBundleSteps(bytes: Uint8Array, options: UnityImportOptions, sliceS
     return { key: meshKey, mesh: read.mesh };
   };
 
-  const resolveTexture = (fileId: number, pathId: number, owner: string): string | null => {
-    const located = fileSet.find(fileId, pathId, sceneIndex);
+  const resolveTexture = (fileId: number, pathId: number, owner: string, base = sceneIndex): string | null => {
+    const located = fileSet.find(fileId, pathId, base);
     if (!located) {
       missing.push({ path: `${owner} → texture ${fileId}:${pathId}`, kind: "texture", reason: "The texture is not in this bundle or in the files it points at." });
       return null;
@@ -686,11 +688,14 @@ function* readBundleSteps(bytes: Uint8Array, options: UnityImportOptions, sliceS
     const name = stringField(value, "m_Name") || `Material ${pathId}`;
     const key = `${located.node}/${name}`;
     if (materials.has(key)) return key;
+    // A material in an external file points to its shader and textures relative to that same file.
+    const base = fileSet.files.findIndex((entry) => entry.file === located.file);
+    const materialBase = base >= 0 ? base : sceneIndex;
     // A shader's own name is what decides the mapping, so it is resolved before the material is read.
     let shaderName = "";
     const shaderPointer = pointerField(value, "m_Shader");
     if (shaderPointer) {
-      const shader = fileSet.find(shaderPointer.fileId, shaderPointer.pathId, sceneIndex);
+      const shader = fileSet.find(shaderPointer.fileId, shaderPointer.pathId, materialBase);
       const shaderValue = shader ? decodeOr(fileSet, shader, missing, `${shader.node}/Shader ${shaderPointer.pathId}`, "shader") : null;
       if (shaderValue) {
         const parsed = objectField(shaderValue, "m_ParsedForm");
@@ -700,9 +705,9 @@ function* readBundleSteps(bytes: Uint8Array, options: UnityImportOptions, sliceS
     const material = readMaterial(value, shaderName);
     materials.set(key, material);
     materialTextures.set(key, {
-      albedo: material.albedo === null ? null : resolveTexture(0, material.albedo, key),
-      normal: material.normalMap === null ? null : resolveTexture(0, material.normalMap, key),
-      emission: material.emissionMap === null ? null : resolveTexture(0, material.emissionMap, key),
+      albedo: material.albedo === null ? null : resolveTexture(material.albedoFileId ?? 0, material.albedo, key, materialBase),
+      normal: material.normalMap === null ? null : resolveTexture(material.normalMapFileId ?? 0, material.normalMap, key, materialBase),
+      emission: material.emissionMap === null ? null : resolveTexture(material.emissionMapFileId ?? 0, material.emissionMap, key, materialBase),
     });
     // An emission map that held more than 1.0 keeps that peak as emission strength: the base colour times the peak, which
     // is what makes a sign or a lamp read as lit rather than merely pale.
@@ -1184,7 +1189,7 @@ export function unityBundleSummary(bytes: Uint8Array, options: UnityImportOption
   readonly unityVersion: string | null;
   readonly gameObjects: number;
 } {
-  const archive = openUnityFs(bytes, { lzma: options.lzma, maxBytes: options.maxBytes });
+  const archive = openUnityFs(bytes, { lzma: options.lzma, maxBytes: options.maxBytes, decryptionKey: options.decryptionKey });
   let sceneNode: string | null = null;
   let unityVersion: string | null = null;
   let gameObjects = 0;

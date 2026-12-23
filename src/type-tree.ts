@@ -28,6 +28,38 @@ export const TYPE_TREE_MANAGED_REFERENCE = 0x4000;
 export const TYPE_TREE_IS_ARRAY = 0x01;
 export const TYPE_TREE_IS_MANAGED_REFERENCE = 0x02;
 
+/**
+ * Unity's built-in type-tree string table, used when a string offset has its high bit set. The table grows only by
+ * appending, so the Unity 6.3 entries cover older files too. Taken from AssetRipper/UnityPy (facts, not code).
+ */
+const COMMON_STRINGS = new Map<number, string>([
+  [0, "AABB"], [5, "AnimationClip"], [19, "AnimationCurve"], [34, "AnimationState"], [49, "Array"],
+  [55, "Base"], [60, "BitField"], [69, "bitset"], [76, "bool"], [81, "char"], [86, "ColorRGBA"],
+  [96, "Component"], [106, "data"], [111, "deque"], [117, "double"], [124, "dynamic_array"],
+  [138, "FastPropertyName"], [155, "first"], [161, "float"], [167, "Font"], [172, "GameObject"],
+  [183, "Generic Mono"], [196, "GradientNEW"], [208, "GUID"], [213, "GUIStyle"], [222, "int"],
+  [226, "list"], [231, "long long"], [241, "map"], [245, "Matrix4x4f"], [256, "MdFour"],
+  [263, "MonoBehaviour"], [277, "MonoScript"], [288, "m_ByteSize"], [299, "m_Curve"],
+  [307, "m_EditorClassIdentifier"], [331, "m_EditorHideFlags"], [349, "m_Enabled"], [359, "m_ExtensionPtr"],
+  [374, "m_GameObject"], [387, "m_Index"], [395, "m_IsArray"], [405, "m_IsStatic"], [416, "m_MetaFlag"],
+  [427, "m_Name"], [434, "m_ObjectHideFlags"], [452, "m_PrefabInternal"], [469, "m_PrefabParentObject"],
+  [490, "m_Script"], [499, "m_StaticEditorFlags"], [519, "m_Type"], [526, "m_Version"], [536, "Object"],
+  [543, "pair"], [548, "PPtr<Component>"], [564, "PPtr<GameObject>"], [581, "PPtr<Material>"],
+  [596, "PPtr<MonoBehaviour>"], [616, "PPtr<MonoScript>"], [633, "PPtr<Object>"], [646, "PPtr<Prefab>"],
+  [659, "PPtr<Sprite>"], [672, "PPtr<TextAsset>"], [688, "PPtr<Texture>"], [702, "PPtr<Texture2D>"],
+  [718, "PPtr<Transform>"], [734, "Prefab"], [741, "Quaternionf"], [753, "Rectf"], [759, "RectInt"],
+  [767, "RectOffset"], [778, "second"], [785, "set"], [789, "short"], [795, "size"], [800, "SInt16"],
+  [807, "SInt32"], [814, "SInt64"], [821, "SInt8"], [827, "staticvector"], [840, "string"],
+  [847, "TextAsset"], [857, "TextMesh"], [866, "Texture"], [874, "Texture2D"], [884, "Transform"],
+  [894, "TypelessData"], [907, "UInt16"], [914, "UInt32"], [921, "UInt64"], [928, "UInt8"],
+  [934, "unsigned int"], [947, "unsigned long long"], [966, "unsigned short"], [981, "vector"],
+  [988, "Vector2f"], [997, "Vector3f"], [1006, "Vector4f"], [1015, "m_ScriptingClassIdentifier"],
+  [1042, "Gradient"], [1051, "Type*"], [1057, "int2_storage"], [1070, "int3_storage"], [1083, "BoundsInt"],
+  [1093, "m_CorrespondingSourceObject"], [1121, "m_PrefabInstance"], [1138, "m_PrefabAsset"],
+  [1152, "FileSize"], [1161, "Hash128"], [1169, "RenderingLayerMask"], [1188, "fixed_array"],
+  [1200, "EntityId"], [1209, "LoadableObjectId"], [1226, "LoadableSceneId"],
+]);
+
 export interface TypeTreeNode {
   readonly type: string;
   readonly name: string;
@@ -44,6 +76,8 @@ export interface TypeTree {
   readonly root: TypeTreeNode;
   /** The type's dependency indices (version 21 and later), when the type is ordinary. */
   readonly dependencies: readonly number[];
+  /** Old fixture/tool bundles pad before an aligned field; real Unity 6 bundles pad after it. */
+  readonly alignBefore?: boolean;
 }
 
 /** A decoded Unity value: primitives stay primitives, objects stay objects, arrays stay arrays. */
@@ -95,8 +129,11 @@ export function readTypeTree(cursor: Cursor, version: number, isReference = fals
   }
   const strings = cursor.take(stringBufferSize, "type-tree strings");
   const readString = (offset: number): string => {
-    // A top bit means “common string table”, which only a player's loose files need; a bundle stores its own strings.
-    if ((offset & 0x8000_0000) !== 0) return `#common:${offset & 0x7fff_ffff}`;
+    // A top bit indexes Unity's built-in common string table; real bundles use it for standard type and field names.
+    if ((offset & 0x8000_0000) !== 0) {
+      const common = offset & 0x7fff_ffff;
+      return COMMON_STRINGS.get(common) ?? `#common:${common}`;
+    }
     if (offset >= strings.length) return "";
     let end = offset;
     while (end < strings.length && strings[end] !== 0) end += 1;
@@ -164,11 +201,9 @@ function isArrayNode(node: TypeTreeNode): boolean {
   return node.type === "Array" || (node.children.length === 2 && node.children[0].name === "size" && node.children[1].name === "data");
 }
 
-/**
- * A node flagged `kAlignBytes` *starts* on a four-byte boundary; the padding belongs before it, not after it.
- * Reading the pad after the value instead shifts every later field, which is how a tree silently decodes wrong.
- */
-function alignBefore(cursor: Cursor, node: TypeTreeNode): void {
+type AlignMode = "before" | "after";
+
+function alignNode(cursor: Cursor, node: TypeTreeNode): void {
   if ((node.metaFlags & TYPE_TREE_ALIGN) !== 0) cursor.align(4);
 }
 
@@ -178,34 +213,40 @@ function alignBefore(cursor: Cursor, node: TypeTreeNode): void {
  * A node with children is an object, except an `Array`, whose children are `size` and `data`. A leaf is a primitive,
  * a string, or a byte range whose layout the tree does not describe (which is kept as bytes rather than dropped).
  */
-export function readTreeNode(cursor: Cursor, node: TypeTreeNode): UnityValue {
-  alignBefore(cursor, node);
+function readNodeValue(cursor: Cursor, node: TypeTreeNode, mode: AlignMode): UnityValue {
+  // Real bundles describe a string as a `string` node with a char `Array` child; the wire layout is still an i32
+  // length and padded bytes, so read it as one aligned string before the generic wrapper unwraps the child array.
+  if (node.type === "string") return cursor.alignedString("a string field");
+  // A TypelessData blob is an i32 byte count followed by that many raw bytes; it is not an Array even though its
+  // two children are named `size` and `data`.
+  if (node.type === "TypelessData" && node.children.length) {
+    const sizeNode = node.children.find((child) => child.name === "size") ?? node.children[0]!;
+    const count = readTreeNode(cursor, sizeNode, mode);
+    const length = typeof count === "number" ? count : Number(count);
+    if (!Number.isFinite(length) || length < 0 || length > UNITY_READ_LIMITS.bytes)
+      throw new UnityFormatError(`A TypelessData field declares ${String(count)} bytes.`);
+    return cursor.take(length, "a byte field").slice();
+  }
   // Unity wraps a whole `vector` in one `Array` child, and the array is the value; keeping the wrapper would make
   // every reader ask for `m_Component.Array` instead of `m_Component`.
-  if (node.children.length === 1 && isArrayNode(node.children[0])) return readTreeNode(cursor, node.children[0]);
+  if (node.children.length === 1 && isArrayNode(node.children[0])) return readTreeNode(cursor, node.children[0], mode);
   if (isArrayNode(node)) {
     const sizeNode = node.children[0];
     const dataNode = node.children[1];
-    const count = readTreeNode(cursor, sizeNode);
+    const count = readTreeNode(cursor, sizeNode, mode);
     const length = typeof count === "number" ? count : Number(count);
     if (!Number.isFinite(length) || length < 0 || length > UNITY_READ_LIMITS.entries)
       throw new UnityFormatError(`An array in the type tree declares ${String(count)} elements.`);
     const items: UnityValue[] = [];
-    for (let index = 0; index < length; index += 1) items.push(readTreeNode(cursor, dataNode));
+    for (let index = 0; index < length; index += 1) items.push(readTreeNode(cursor, dataNode, mode));
     return items;
   }
   if (node.children.length) {
     const value: Record<string, UnityValue> = {};
-    for (const child of node.children) value[child.name || `field${child.index}`] = readTreeNode(cursor, child);
+    for (const child of node.children) value[child.name || `field${child.index}`] = readTreeNode(cursor, child, mode);
     return value;
   }
   const type = node.type;
-  if (type === "string") {
-    // A string is an i32 length and its bytes, padded to four.
-
-    const value = cursor.alignedString("a string field");
-    return value;
-  }
   if (type === "bool") {
     return cursor.u8("a boolean") !== 0;
   }
@@ -231,9 +272,16 @@ export function readTreeNode(cursor: Cursor, node: TypeTreeNode): UnityValue {
   return cursor.u8();
 }
 
+export function readTreeNode(cursor: Cursor, node: TypeTreeNode, mode: AlignMode = "after"): UnityValue {
+  if (mode === "before") alignNode(cursor, node);
+  const value = readNodeValue(cursor, node, mode);
+  if (mode === "after") alignNode(cursor, node);
+  return value;
+}
+
 /** Read a whole object by its tree; the returned value is the root node's object. */
 export function readObjectByTree(cursor: Cursor, tree: TypeTree): Record<string, UnityValue> {
-  const value = readTreeNode(cursor, tree.root);
+  const value = readTreeNode(cursor, tree.root, tree.alignBefore ? "before" : "after");
   return value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Uint8Array)
     ? (value as Record<string, UnityValue>)
     : { value };

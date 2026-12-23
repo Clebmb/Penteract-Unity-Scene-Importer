@@ -217,13 +217,18 @@ function readVertexStreams(vertexData: UnityObject): VertexStreams {
       stream: numberField(channel, "stream"),
       offset: numberField(channel, "offset"),
       format: numberField(channel, "format"),
-      dimension: numberField(channel, "dimension"),
+      // Unity keeps flags in the high nibble of the dimension byte; the component count is the low nibble.
+      dimension: numberField(channel, "dimension") & 0x0f,
     });
   }
-  const dataSize = numberField(vertexData, "m_DataSize");
-  const data = bytesField(vertexData, "_typelessdata").length
-    ? bytesField(vertexData, "_typelessdata")
-    : bytesField(vertexData, "m_Data");
+  // Real type trees store the vertex buffer as a TypelessData `m_DataSize` blob; older layouts name it `m_Data`.
+  const blob = vertexData["m_DataSize"];
+  const data = blob instanceof Uint8Array && blob.length
+    ? blob
+    : bytesField(vertexData, "_typelessdata").length
+      ? bytesField(vertexData, "_typelessdata")
+      : bytesField(vertexData, "m_Data");
+  const dataSize = data.length || numberField(vertexData, "m_DataSize");
   return { vertexCount, channels, data, dataSize };
 }
 

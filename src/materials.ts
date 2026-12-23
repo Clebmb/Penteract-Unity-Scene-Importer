@@ -26,11 +26,15 @@ export interface UnityMaterial {
   readonly color: readonly [number, number, number, number];
   /** The albedo texture's object reference (a path id), when the material names one. */
   readonly albedo: number | null;
+  /** The PPtr file id that goes with the albedo path id, relative to the material's own file. */
+  readonly albedoFileId?: number;
   /** The property the albedo came from, e.g. `_MainTex`. A report quotes it. */
   readonly albedoProperty: string;
   readonly normalMap: number | null;
+  readonly normalMapFileId?: number;
   readonly emission: readonly [number, number, number] | null;
   readonly emissionMap: number | null;
+  readonly emissionMapFileId?: number;
   readonly tiling: readonly [number, number];
   readonly offset: readonly [number, number];
   readonly transparency: Transparency;
@@ -83,6 +87,7 @@ function propertyIndex(object: UnityObject, key: string, inner: string): Map<str
 
 interface TexEnv {
   readonly pointer: number | null;
+  readonly fileId: number;
   readonly property: string;
   /** A texture entry carries its own scale and offset, which is where Unity keeps them for a shader property. */
   readonly tiling: readonly [number, number] | null;
@@ -99,12 +104,13 @@ function texEnv(index: Map<string, UnityObject>, names: readonly string[]): TexE
     const offset = objectField(entry, "m_Offset");
     return {
       pointer: pointer.pathId,
+      fileId: pointer.fileId,
       property: name,
       tiling: scale ? [numberField(scale, "x", 1), numberField(scale, "y", 1)] : null,
       offset: offset ? [numberField(offset, "x", 0), numberField(offset, "y", 0)] : null,
     };
   }
-  return { pointer: null, property: "", tiling: null, offset: null };
+  return { pointer: null, fileId: 0, property: "", tiling: null, offset: null };
 }
 
 function floatValue(floats: Map<string, UnityObject>, names: readonly string[], fallback: number): number {
@@ -214,10 +220,13 @@ export function readMaterial(object: UnityObject, shaderName: string): UnityMate
     shader: shaderName,
     color,
     albedo: albedo.pointer,
+    albedoFileId: albedo.fileId,
     albedoProperty: albedo.property,
     normalMap: normal.pointer,
+    normalMapFileId: normal.fileId,
     emission: emissionColor && (emissionColor[0] > 0 || emissionColor[1] > 0 || emissionColor[2] > 0) ? [emissionColor[0], emissionColor[1], emissionColor[2]] : null,
     emissionMap: emissionMap.pointer,
+    emissionMapFileId: emissionMap.fileId,
     tiling,
     offset,
     transparency: cutout ? "cutout" : transparency,

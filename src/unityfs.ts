@@ -28,6 +28,7 @@
 import { Cursor, UNITY_READ_LIMITS, UnityFormatError, startsWith } from "./binary";
 import { decodeLzma } from "./lzma";
 import { decompressLz4Stream } from "./lz4";
+import { decryptUnityCnBlock } from "./unity-cn";
 
 export const UNITYFS_SIGNATURE = "UnityFS";
 
@@ -49,6 +50,8 @@ export const UNITYFS_FLAGS = Object.freeze({
   oldWebPluginCompatibility: 0x100,
   /** Documented by the format notes as “pad the data to 16 bytes”; UnityPy reads the same bit as a flag. */
   padData: 0x200,
+  /** Unity 6 / VRChat UnityCN encryption: every data block is wrapped in AES-256-GCM envelopes. */
+  unityCnEncrypted: 0x400,
 });
 
 export interface UnityFsHeader {
@@ -97,6 +100,8 @@ export interface UnityFsOpenOptions {
   readonly lzma?: UnityFsLzmaDecoder;
   /** A lower cap than the module's own, when a caller wants one. */
   readonly maxBytes?: number;
+  /** The 32-byte UnityCN AES-256-GCM key for an encrypted bundle (header flag 0x400). */
+  readonly decryptionKey?: Uint8Array;
 }
 
 export interface UnityFsArchive {
@@ -269,6 +274,11 @@ function readBlockTable(table: Uint8Array): { blocks: UnityFsBlock[]; nodes: Uni
  */
 export function openUnityFs(bytes: Uint8Array, options: UnityFsOpenOptions = {}): UnityFsArchive {
   const header = readUnityFsHeader(bytes);
+  const encrypted = (header.flags & UNITYFS_FLAGS.unityCnEncrypted) !== 0;
+  if (encrypted && !options.decryptionKey)
+    throw new UnityFormatError(
+      "This is an encrypted Unity 6 (UnityCN) bundle. It needs its 32-byte decryption key; a VRChat world's key is derived from its wrld_… world id, while an avatar's key is issued by VRChat for that file.",
+    );
   const maxBytes = options.maxBytes ?? UNITY_READ_LIMITS.bytes;
   const tableBytes = bytes.subarray(
     header.blocksInfoOffset,
@@ -303,7 +313,8 @@ export function openUnityFs(bytes: Uint8Array, options: UnityFsOpenOptions = {})
       throw new UnityFormatError(
         `Block ${block.index} needs ${block.compressedSize} bytes at ${fileOffset}, past the file's ${bytes.length}.`,
       );
-    const chunk = bytes.subarray(fileOffset, end);
+    const rawChunk = bytes.subarray(fileOffset, end);
+    const chunk = encrypted ? decryptUnityCnBlock(rawChunk, options.decryptionKey!) : rawChunk;
     const decoded = decodeDataBlock(block, chunk, options);
     data.set(decoded, written);
     blocks.push({ ...block, offset: fileOffset });

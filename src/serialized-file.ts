@@ -188,6 +188,25 @@ function readBytes16(cursor: Cursor): Uint8Array {
   return cursor.take(16, "a hash").slice();
 }
 
+/**
+ * Unity writes metadata strings as NUL-terminated text padded to 4 bytes; the test fixtures and some older tools
+ * write a 32-bit length first. A length is 0–16 MiB (so its high byte is zero), while real text starts with a
+ * printable byte, so the two forms are distinguishable without guessing.
+ */
+function isLengthPrefixedMetadataString(cursor: Cursor): boolean {
+  const probe = cursor.position + 4 <= cursor.end ? cursor.view.getInt32(cursor.position, cursor.littleEndian) : -1;
+  return probe >= 0 && probe <= 16 * 1024 * 1024;
+}
+
+function readMetadataString(cursor: Cursor, what: string): string {
+  if (isLengthPrefixedMetadataString(cursor)) return cursor.alignedString(what);
+  return cursor.cstring(what, 65536);
+}
+
+function withAlignMode(type: SerializedType, alignBefore: boolean): SerializedType {
+  return alignBefore && type.tree ? { ...type, tree: { ...type.tree, alignBefore: true } } : type;
+}
+
 function readTypeEntry(
   cursor: Cursor,
   version: number,
@@ -234,7 +253,10 @@ export function readSerializedFile(bytes: Uint8Array): SerializedFile {
     start: header.metadataStart,
     end: header.metadataStart + header.metadataSize,
   });
-  const unityVersion = cursor.alignedString("Unity version");
+  // The older length-prefixed metadata style goes with type trees that align before a value; real Unity 6
+  // bundles write NUL-terminated metadata strings and align after the value.
+  const alignBefore = isLengthPrefixedMetadataString(cursor);
+  const unityVersion = readMetadataString(cursor, "Unity version");
   const targetPlatform = cursor.i32("target platform");
   const hasTypeTree = cursor.u8("has-type-tree byte") !== 0;
 
@@ -243,7 +265,7 @@ export function readSerializedFile(bytes: Uint8Array): SerializedFile {
     throw new UnityFormatError(`This SerializedFile declares ${typeCount} types, which is not a type count.`);
   const types: SerializedType[] = [];
   for (let index = 0; index < typeCount; index += 1)
-    types.push(readTypeEntry(cursor, header.version, hasTypeTree, index, false));
+    types.push(withAlignMode(readTypeEntry(cursor, header.version, hasTypeTree, index, false), alignBefore));
 
   const objectCount = cursor.i32("object count");
   if (objectCount < 0 || objectCount > UNITY_READ_LIMITS.entries)
@@ -285,10 +307,10 @@ export function readSerializedFile(bytes: Uint8Array): SerializedFile {
     throw new UnityFormatError(`This SerializedFile declares ${externalCount} external files, which is not a count.`);
   const externals: SerializedExternal[] = [];
   for (let index = 0; index < externalCount; index += 1) {
-    cursor.alignedString("external path");
+    readMetadataString(cursor, "external path");
     const guid = readBytes16(cursor);
     const type = cursor.i32("external type");
-    const path = cursor.alignedString("external path");
+    const path = readMetadataString(cursor, "external path");
     const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
     externals.push({ path, guid, type, name });
   }
@@ -299,10 +321,10 @@ export function readSerializedFile(bytes: Uint8Array): SerializedFile {
     if (count < 0 || count > 65_536)
       throw new UnityFormatError(`This SerializedFile declares ${count} reference types, which is not a count.`);
     for (let index = 0; index < count; index += 1)
-      referenceTypes.push(readTypeEntry(cursor, header.version, hasTypeTree, index, true));
+      referenceTypes.push(withAlignMode(readTypeEntry(cursor, header.version, hasTypeTree, index, true), alignBefore));
   }
 
-  const userInformation = header.version >= 5 && cursor.remaining >= 4 ? cursor.alignedString("user information") : "";
+  const userInformation = header.version >= 5 && cursor.remaining >= 4 ? readMetadataString(cursor, "user information") : "";
 
   return {
     header,

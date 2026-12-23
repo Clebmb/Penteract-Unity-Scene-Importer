@@ -45,10 +45,10 @@ information string.
   type index).
 * Externals are `{string path, i32 GUID, i32 type, string file name}`.
 
-* **Divergence, the align flag.** The roadmap says "metadata alignment". The source says more: a type tree node
-  flagged `kAlignBytes` (`0x4000`) **starts** on a four-byte boundary, so the padding belongs *before* the field.
-  Aligning after the value reads every following field one to three bytes early and silently decodes nonsense —
-  this was measured on a synthetic bundle before it was fixed. `type-tree.ts` aligns before.
+* **The align flag.** A type tree node flagged `kAlignBytes` (`0x4000`) ends on a four-byte boundary in real
+  Unity 6 bundles, so the padding belongs *after* the field. Older synthetic fixtures use length-prefixed metadata
+  strings and pad *before* the field; `serialized-file.ts` records that style on each type tree so both read
+  correctly.
 * **Divergence, no type tree.** The roadmap says read known class layouts "per Unity version". This build reads
   one layout per class (`layouts.ts`: GameObject, Transform, MeshFilter, Renderer, colliders, Light,
   AudioSource, MonoScript, Texture2D, Material) and **lists** anything else by class id instead of guessing.
